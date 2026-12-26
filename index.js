@@ -1,73 +1,58 @@
-
-import express from 'express';
-import cors from 'cors';
-import { MongoClient, ServerApiVersion } from 'mongodb';
-import dotenv from 'dotenv';
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+import { getDb, cols, ensureIndexes, closeDb } from "./src/db.js";
+import router, { stripeWebhook } from "./src/routes.js";
 
 dotenv.config();
 
 const app = express();
 const port = process.env.PORT || 5000;
 
-app.use(cors());
-app.use(express.json());
+// Restrict CORS to configured frontend origins (comma-separated CLIENT_URL).
+const origins = (process.env.CLIENT_URL || "http://localhost:3000")
+  .split(",").map((s) => s.trim()).filter(Boolean);
+app.use(cors({
+  origin: (origin, cb) => {
+    if (!origin || origins.includes(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return cb(null, true);
+    cb(new Error("CORS: origin not allowed"));
+  },
+  credentials: true,
+  allowedHeaders: ["Content-Type", "Authorization"],
+  methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+}));
 
-const uri = process.env.MONGODB_URI;
-
-if (!uri) {
-  throw new Error('MONGODB_URI is missing!');
-}
-
-const client = new MongoClient(uri, {
-  serverApi: {
-    version: ServerApiVersion.v1,
-    strict: true,
-    deprecationErrors: true,
-  }
+// Stripe webhook needs the raw body; mount it before the JSON parser.
+app.post("/api/payments/webhook", express.raw({ type: "application/json", limit: "1mb" }), (req, res, next) => {
+  req.rawBody = req.body;
+  stripeWebhook(req, res).catch(next);
 });
 
-async function run() {
-  try {
-    await client.connect();
+app.use(express.json({ limit: "2mb" }));
+app.use("/api", router);
 
-    const database = client.db('bechedao');
-    const usersCollection = database.collection('users');
+app.get("/", (req, res) => res.send("Bechedaw API is running"));
 
-    console.log('Successfully connected to MongoDB!');
+// Centralized error handling — never leak stack traces or internals.
+app.use((err, req, res, next) => {
+  console.error(err);
+  const status = err.status || (err.message === "CORS: origin not allowed" ? 403 : 500);
+  res.status(status).json({ success: false, message: status === 500 ? "Internal server error" : err.message });
+});
+app.use((req, res) => res.status(404).json({ success: false, message: "Route not found" }));
 
-    app.get('/', (req, res) => {
-      res.send('Server is running!');
-    });
-
-    // GET users
-    app.get('/users', async (req, res) => {
-      try {
-        const result = await usersCollection.find().toArray();
-        res.send(result);
-      } catch (error) {
-        res.status(500).send({ message: error.message });
-      }
-    });
-
-    // POST user
-    app.post('/users', async (req, res) => {
-      try {
-        const newUser = req.body;
-        const result = await usersCollection.insertOne(newUser);
-        res.status(201).send(result);
-      } catch (error) {
-        res.status(500).send({ message: error.message });
-      }
-    });
-
-    app.listen(port, () => {
-      console.log(`Server is running on port ${port}`);
-    });
-
-  } catch (error) {
-    console.error('MongoDB connection error:', error);
-    process.exit(1);
-  }
+async function start() {
+  await getDb(); // connect before accepting traffic
+  const c = await cols();
+  await ensureIndexes(c);
+  const server = app.listen(port, () => console.log(`Bechedaw API running on port ${port}`));
+  const shutdown = async (signal) => {
+    console.log(`${signal}: shutting down gracefully`);
+    server.close(async () => { await closeDb(); process.exit(0); });
+    setTimeout(() => process.exit(1), 10000).unref();
+  };
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
-run();
+start().catch((err) => { console.error("Failed to start:", err.message); process.exit(1); });
